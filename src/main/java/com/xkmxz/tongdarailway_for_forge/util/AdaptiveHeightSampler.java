@@ -1,16 +1,17 @@
 package com.xkmxz.tongdarailway_for_forge.util;
 
-import java.util.concurrent.*;
+import java.util.HashMap;
+import java.util.Map;
 
 public class AdaptiveHeightSampler {
     private final double threshold;
     private final int maxLevel;
     private final int samplesPerNode;
     private QuadTree root;
-    private final ExecutorService executor;
     private final HeightFunction heightFunction;
-    private CountDownLatch latch = null;
-    int count = 0;
+    private final Map<SamplePoint, Double> samples = new HashMap<>();
+
+    private record SamplePoint(double x, double z) {}
 
     private class QuadTree {
         double minX, minZ, maxX, maxZ;
@@ -30,23 +31,21 @@ public class AdaptiveHeightSampler {
             this.isLeaf = true;
         }
     }
-    private static final ExecutorService SHARED_EXECUTOR = Executors.newCachedThreadPool();
 
     public AdaptiveHeightSampler(double threshold, int maxLevel, int samplesPerNode, HeightFunction heightFunction) {
         this.threshold = threshold;
         this.maxLevel = maxLevel;
         this.samplesPerNode = samplesPerNode;
         this.heightFunction = heightFunction;
-        // 不再创建新线程池，使用共享的
-        this.executor = SHARED_EXECUTOR;
     }
 
-    public void buildQuadTree(double regionSize) throws InterruptedException {
-        latch = new CountDownLatch(1);
-        addCount();
+    public void buildQuadTree(double regionSize) {
         root = new QuadTree(0, 0, regionSize, regionSize, 0);
-        buildNode(root);
-        latch.await();
+        try {
+            buildNode(root);
+        } finally {
+            samples.clear();
+        }
     }
 
     private void buildNode(QuadTree node) {
@@ -54,16 +53,9 @@ public class AdaptiveHeightSampler {
 
         if (shouldSplit(node)) {
             splitNode(node);
-            processChildrenInParallel(node);
-        }
-        subCount();
-    }
-
-    private void processChildrenInParallel(QuadTree parent) {
-        for (int i = 0; i < 4; i++) {
-            addCount();
-            final QuadTree child = parent.children[i];
-            executor.submit(() -> buildNode(child));
+            for (QuadTree child : node.children) {
+                buildNode(child);
+            }
         }
     }
 
@@ -71,16 +63,17 @@ public class AdaptiveHeightSampler {
         int n = samplesPerNode;
         node.heightSamples = new double[n][n];
         node.minHeight = Double.MAX_VALUE;
-        node.maxHeight = Double.MIN_VALUE;
+        node.maxHeight = Double.NEGATIVE_INFINITY;
 
         double stepX = (node.maxX - node.minX) / (n - 1);
         double stepZ = (node.maxZ - node.minZ) / (n - 1);
 
         for (int i = 0; i < n; i++) {
+            double x = i == n - 1 ? node.maxX : node.minX + i * stepX;
             for (int j = 0; j < n; j++) {
-                double x = node.minX + i * stepX;
-                double z = node.minZ + j * stepZ;
-                double height = getHeight(x, z);
+                double z = j == n - 1 ? node.maxZ : node.minZ + j * stepZ;
+                SamplePoint point = new SamplePoint(x, z);
+                double height = samples.computeIfAbsent(point, p -> getHeight(p.x(), p.z()));
 
                 node.heightSamples[i][j] = height;
                 node.minHeight = Math.min(node.minHeight, height);
@@ -194,11 +187,6 @@ public class AdaptiveHeightSampler {
         return interpolated;
     }
 
-    public void shutdown() {
-        // 共享线程池，不关闭
-        // 如果需要确保所有任务完成，可以调用 awaitTermination，但不 shutdown
-    }
-
     public void printStatistics() {
         Stats stats = new Stats();
         collectStats(root, stats);
@@ -224,23 +212,12 @@ public class AdaptiveHeightSampler {
         }
     }
 
-    private synchronized void addCount() {
-        count++;
-    }
-
-    private synchronized void subCount() {
-        count--;
-        if (count == 0)
-            latch.countDown();
-    }
-
     private static class Stats {
         int totalNodes = 0;
         int leafNodes = 0;
         int maxDepth = 0;
         int totalSamples = 0;
     }
-
 
     @FunctionalInterface
     public interface HeightFunction {

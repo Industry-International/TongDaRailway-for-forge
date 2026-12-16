@@ -1,11 +1,6 @@
 package com.xkmxz.tongdarailway_for_forge.util;
 
-import com.xkmxz.tongdarailway_for_forge.railway.RegionPos;
-
 import java.util.*;
-
-import com.xkmxz.tongdarailway_for_forge.Config;
-import static com.xkmxz.tongdarailway_for_forge.railway.RailwayMap.samplingNum;
 
 // Reference: https://www.redblobgames.com/pathfinding/a-star/introduction.html
 public class AStarPathfinder {
@@ -17,14 +12,15 @@ public class AStarPathfinder {
     };
 
     // Movement cost: cardinal is 1, diagonal is sqrt(2) ≈ 1.414
+    private static final double DIAGONAL_COST = 1.414;
     private static final double[] MOVEMENT_COST = {
             1.0, 1.0, 1.0, 1.0,                  // Cardinal
-            1.414, 1.414, 1.414, 1.414           // Diagonal
+            DIAGONAL_COST, DIAGONAL_COST, DIAGONAL_COST, DIAGONAL_COST
     };
 
     public static List<int[]> findPath(int[][] image, int[] start, int[] end, AdditionalCostFunction additionalCostFunction) {
         if (image == null || image.length == 0 || image[0].length == 0) {
-            return new ArrayList<>();
+            return List.of();
         }
 
         int rows = image.length;
@@ -33,45 +29,40 @@ public class AStarPathfinder {
         // Verify start and end are within image bounds
         if (!isValidCoordinate(start[0], start[1], rows, cols) ||
                 !isValidCoordinate(end[0], end[1], rows, cols)) {
-            return new ArrayList<>();
+            return List.of();
         }
 
         // Priority queue sorted by f value
-        PriorityQueue<Node> openSet = new PriorityQueue<>(Comparator.comparingDouble(node -> node.f));
+        PriorityQueue<Node> openSet = new PriorityQueue<>(Comparator.comparingDouble(Node::priority));
 
         // Record g value for each node (actual cost from start)
         double[][] gScore = new double[rows][cols];
         for (double[] row : gScore) {
-            Arrays.fill(row, Double.MAX_VALUE);
+            Arrays.fill(row, Double.POSITIVE_INFINITY);
         }
 
-        // Record parent node for path reconstruction
-        Node[][] cameFrom = new Node[rows][cols];
-
-        // Initialize start node
-        Node startNode = new Node(start[0], start[1]);
-        startNode.g = 0;
-        startNode.h = heuristic(start, end);
-        startNode.f = startNode.g + startNode.h;
-
         gScore[start[0]][start[1]] = 0;
-        openSet.offer(startNode);
-
-        // Track nodes in open set
-        boolean[][] inOpenSet = new boolean[rows][cols];
-        inOpenSet[start[0]][start[1]] = true;
+        openSet.offer(new Node(start[0], start[1], 0, heuristic(start[0], start[1], end), null));
 
         while (!openSet.isEmpty()) {
             Node current = openSet.poll();
             int currentX = current.x;
             int currentY = current.y;
-
-            // Reached end, reconstruct path
-            if (currentX == end[0] && currentY == end[1]) {
-                return reconstructPath(cameFrom, current);
+            if (current.cost != gScore[currentX][currentY]) {
+                continue;
             }
 
-            inOpenSet[currentX][currentY] = false;
+            // Charge per expanded cell. The endpoint still has to be passable.
+            double additionalCost = additionalCostFunction.cost(currentX, currentY);
+            if (!Double.isFinite(additionalCost)) {
+                continue;
+            }
+            if (currentX == end[0] && currentY == end[1]) {
+                return reconstructPath(current);
+            }
+
+            int currentHeight = image[currentX][currentY];
+            double departureCost = current.cost + additionalCost;
 
             // Explore all possible movements
             for (int i = 0; i < DIRECTIONS.length; i++) {
@@ -85,30 +76,18 @@ public class AStarPathfinder {
                 }
 
                 // Calculate movement cost
-                double movementCost = MOVEMENT_COST[i];
-                double pixelCost = Math.abs(image[currentX][currentY] - image[newX][newY]);
-                double tentativeG = current.g + movementCost + pixelCost + additionalCostFunction.cost(currentX, currentY);
+                double heightCost = Math.abs((long) currentHeight - image[newX][newY]);
+                double tentativeG = departureCost + MOVEMENT_COST[i] + heightCost;
 
-                // Found better path
                 if (tentativeG < gScore[newX][newY]) {
-                    Node neighbor = new Node(newX, newY);
-                    neighbor.g = tentativeG;
-                    neighbor.h = heuristic(new int[]{newX, newY}, end);
-                    neighbor.f = neighbor.g + neighbor.h;
-
-                    cameFrom[newX][newY] = current;
                     gScore[newX][newY] = tentativeG;
-
-                    if (!inOpenSet[newX][newY]) {
-                        openSet.offer(neighbor);
-                        inOpenSet[newX][newY] = true;
-                    }
+                    openSet.offer(new Node(newX, newY, tentativeG, tentativeG + heuristic(newX, newY, end), current));
                 }
             }
         }
 
         // Open set empty without reaching end, no path
-        return new ArrayList<>();
+        return List.of();
     }
 
     // Check if coordinate is valid
@@ -116,61 +95,31 @@ public class AStarPathfinder {
         return x >= 0 && x < rows && y >= 0 && y < cols;
     }
 
-    // Heuristic function using Euclidean distance
-    private static double heuristic(int[] a, int[] b) {
-        int dx = Math.abs(a[0] - b[0]);
-        int dy = Math.abs(a[1] - b[1]);
-        return Math.sqrt(dx * dx + dy * dy);
+    private static double heuristic(int x, int y, int[] end) {
+        int dx = Math.abs(x - end[0]);
+        int dy = Math.abs(y - end[1]);
+        return Math.max(dx, dy) + (DIAGONAL_COST - 1) * Math.min(dx, dy);
     }
 
     // Reconstruct path
-    private static List<int[]> reconstructPath(Node[][] cameFrom, Node current) {
-        List<int[]> path = new ArrayList<>();
+    private static List<int[]> reconstructPath(Node current) {
+        Deque<int[]> path = new ArrayDeque<>();
 
         // Trace back from end to start
         while (current != null) {
-            path.add(0, new int[]{current.x, current.y});
-            current = cameFrom[current.x][current.y];
+            path.addFirst(new int[]{current.x, current.y});
+            current = current.parent;
         }
 
-        return path;
+        return new ArrayList<>(path);
     }
 
-    // Node class
-    static class Node {
-        int x, y;
-        double g; // Actual cost from start
-        double h; // Heuristic cost estimate
-        double f; // Total cost f = g + h
+    private record Node(int x, int y, double cost, double priority, Node parent) {}
 
-        Node(int x, int y) {
-            this.x = x;
-            this.y = y;
-        }
-    }
-
-    // Additional cost function interface
+    /** Additional non-negative cost of leaving a cell. Infinity marks an impassable cell. */
     @FunctionalInterface
     public interface AdditionalCostFunction {
         double cost(int x, int y);
     }
 
-    public static int[] world2PicPos(int[] worldPos, RegionPos centerRegionPos) {
-        int wx = worldPos[0];
-        int wz = worldPos[1];
-        return new int[]{
-                (wx - (centerRegionPos.x() - 1) * Config.chunkGroupSize * 16) * samplingNum / 16,
-                (wz - (centerRegionPos.z() - 1) * Config.chunkGroupSize * 16) * samplingNum / 16
-        };
-    }
-
-    public static int[] pic2RegionPos(int[] picPos) {
-        int px = picPos[0];
-        int pz = picPos[1];
-        return new int[]{
-                px - Config.chunkGroupSize * samplingNum,
-                pz - Config.chunkGroupSize * samplingNum,
-                picPos[2]
-        };
-    }
 }

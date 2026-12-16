@@ -1,17 +1,18 @@
 package com.xkmxz.tongdarailway_for_forge.railway;
 
 import com.xkmxz.tongdarailway_for_forge.Config;
+import com.xkmxz.tongdarailway_for_forge.Tongdarailway_for_forge;
 import com.xkmxz.tongdarailway_for_forge.railway.planner.RoutePlanner;
 import com.xkmxz.tongdarailway_for_forge.railway.planner.StationPlanner;
 import com.xkmxz.tongdarailway_for_forge.structure.TrackPutInfo;
 import com.xkmxz.tongdarailway_for_forge.util.*;
+import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.IntTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
-import net.minecraft.server.level.WorldGenRegion;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
@@ -36,32 +37,57 @@ public class RailwayMap {
     }
 
     // Plan railway routes method
-    public void startPlanningRoutes(WorldGenRegion level) {
-        // Generate height map
-        RoutePlanner routePlanner = new RoutePlanner(regionPos);
-        int[][] costMap = routePlanner.getCostMap(level);
-
-        // Generate station positions and connection planning
+    public void startPlanningRoutes(ServerLevel level, RailwayBuilder builder) {
         StationPlanner stationPlanner = new StationPlanner(regionPos);
-        stations.addAll(StationPlanner.generateStation(regionPos, level.getLevel(), level.getSeed()));
-        var connections = stationPlanner.generateConnections(level.getLevel(), level.getSeed());
-
-        // Generate route map
+        stations.addAll(StationPlanner.generateStation(regionPos, level, level.getSeed()));
+        var connections = stationPlanner.generateConnections(level, level.getSeed(), stations);
+        int waterHeight = level.getSeaLevel() + 2;
         for (StationPlanner.ConnectionGenInfo connection : connections) {
-            // Convert to picture coordinate system
-            int[] picStart = AStarPathfinder.world2PicPos(connection.connectStart(), regionPos);
-            int[] picEnd = AStarPathfinder.world2PicPos(connection.connectEnd(), regionPos);
+            RegionPos neighbor = regionPos.equals(connection.startRegion()) ? connection.endRegion() : connection.startRegion();
+            if (reuseSavedConnection(builder.getRailwayMap(neighbor), connection)) {
+                continue;
+            }
+            // Both ends use the same origin, bounds and direction for this connection.
+            RoutePlanner routePlanner = new RoutePlanner(connection.startRegion());
+            int[][] costMap = routePlanner.getConnectionHeights(builder, connection.endRegion());
+            int[] picStart = routePlanner.worldToGrid(connection.connectStart());
+            int[] picEnd = routePlanner.worldToGrid(connection.connectEnd());
+            AStarPathfinder.AdditionalCostFunction corridor = corridorCost(picStart, picEnd);
             List<int[]> way = AStarPathfinder.findPath(costMap, picStart, picEnd,
-                    (x, y) -> {
-                        int scopeLimit = scopeLimit(x, y, picStart, picEnd);
-                        int heightLimit = costMap[x][y] < level.getSeaLevel() + 2 ? 100 : 0;
-                        return scopeLimit + heightLimit;
-                    });
-
-            // Set actual route
-            var route = routePlanner.getWay(way, costMap, connection, level.getLevel());
+                    (x, z) -> corridor.cost(x, z) + (costMap[x][z] < waterHeight ? 100 : 0));
+            if (way.isEmpty()) {
+                Tongdarailway_for_forge.LOGGER.warn("No railway path between {} and {}", connection.start(), connection.end());
+                continue;
+            }
+            var route = routePlanner.getWay(way, costMap, connection, level);
             putChunk(route);
         }
+    }
+
+    // Older maps stored the entire connection's tracks, including the part in this region.
+    private boolean reuseSavedConnection(RailwayMap neighbor, StationPlanner.ConnectionGenInfo connection) {
+        if (neighbor == null) return false;
+        Vec3 exit = neighbor.regionPos.equals(connection.startRegion()) ? connection.start() : connection.end();
+        ChunkPos exitChunk = new ChunkPos(BlockPos.containing(exit));
+        for (var curve : neighbor.routeMap.getOrDefault(exitChunk, Set.of())) {
+            var segments = curve.getSegments();
+            if (segments.isEmpty()
+                    || segments.get(0).evaluate(0).distanceToSqr(new CurveRoute.Point3D(connection.start())) > 0
+                    || segments.get(segments.size() - 1).evaluate(1).distanceToSqr(new CurveRoute.Point3D(connection.end())) > 0) {
+                continue;
+            }
+            List<TrackPutInfo> tracks = new ArrayList<>();
+            neighbor.trackMap.forEach((chunk, entries) -> {
+                if (regionPos.equals(MyMth.regionPosFromChunkPos(chunk))) {
+                    tracks.addAll(entries);
+                }
+            });
+            if (!tracks.isEmpty()) {
+                putChunk(new RoutePlanner.ResultWay(curve, tracks));
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -76,7 +102,7 @@ public class RailwayMap {
                         int cx = (int) Math.floor(p.x) + i;
                         int cz = (int) Math.floor(p.z) + j;
                         if (cx >= regionPos.x() * Config.chunkGroupSize && cx < (regionPos.x() + 1) * Config.chunkGroupSize && cz >= regionPos.z() * Config.chunkGroupSize && cz < (regionPos.z() + 1) * Config.chunkGroupSize) {
-                            routeMap.computeIfAbsent(new ChunkPos(cx, cz), k -> new HashSet<>())
+                            routeMap.computeIfAbsent(new ChunkPos(cx, cz), k -> new LinkedHashSet<>())
                                     .add(route.way());
                         }
                     }
@@ -85,35 +111,28 @@ public class RailwayMap {
         }
 
         for (TrackPutInfo track : route.trackPutInfos()) {
-            var pos = track.pos();
-            trackMap.computeIfAbsent(new ChunkPos(Math.floorDiv(pos.getX(), 16), Math.floorDiv(pos.getZ(), 16)), k -> new ArrayList<>()).add(track);
+            ChunkPos chunk = new ChunkPos(track.pos());
+            if (regionPos.equals(MyMth.regionPosFromChunkPos(chunk))) {
+                trackMap.computeIfAbsent(chunk, k -> new ArrayList<>()).add(track);
+            }
         }
     }
 
-    public static int scopeLimit(int x, int z, int[] picStart, int[] picEnd) {
-        // Pathfinding scope limit
-        int maxCost = 10000;
-        int A = 64;
-
-        double length = new Vec2(picEnd[0] - picStart[0], picEnd[1] - picStart[1]).length();
-
-        Vec3 p = new Vec3(x, 0, z);
-
-        Vec3 va = new Vec3(picEnd[0] - picStart[0], 0, picEnd[1] - picStart[1]).normalize();
-        Vec3 vert = new Vec3(0, 1, 0);
-        Vec3 vb = va.cross(vert);
-
-        double a = p.dot(va) / length;
-        if (a < 0 || a > 1)
-            return maxCost;
-
-        double b = Math.abs(p.dot(vb));
-        double py = A * Math.sin(Math.PI * a);
-
-        if (b > py)
-            return maxCost;
-
-        return 0;
+    private static AStarPathfinder.AdditionalCostFunction corridorCost(int[] start, int[] end) {
+        int dx = end[0] - start[0];
+        int dz = end[1] - start[1];
+        double lengthSquared = (double) dx * dx + (double) dz * dz;
+        double length = Math.sqrt(lengthSquared);
+        return (x, z) -> {
+            int offsetX = x - start[0];
+            int offsetZ = z - start[1];
+            double projection = (double) offsetX * dx + (double) offsetZ * dz;
+            if (projection <= 0 || projection >= lengthSquared) {
+                return (x == start[0] && z == start[1]) || (x == end[0] && z == end[1]) ? 0 : 10000;
+            }
+            double distance = Math.abs((double) offsetZ * dx - (double) offsetX * dz) / length;
+            return distance <= 64 * Math.sin(Math.PI * projection / lengthSquared) ? 0 : 10000;
+        };
     }
 
     public CompoundTag toNBT() {
@@ -196,7 +215,7 @@ public class RailwayMap {
                 CompoundTag chunkNbt = (CompoundTag) tag;
                 ChunkPos chunkPos = new ChunkPos(chunkNbt.getInt("ChunkPosX"), chunkNbt.getInt("ChunkPosZ"));
                 if (chunkNbt.contains("Routes")) {
-                    Set<CurveRoute.CompositeCurve> routes = new HashSet<>();
+                    Set<CurveRoute.CompositeCurve> routes = new LinkedHashSet<>();
                     for (Tag tag1 : chunkNbt.getList("Routes", Tag.TAG_INT)) {
                         int index = ((IntTag) tag1).getAsInt();
                         CurveRoute.CompositeCurve route = palette.get(index);

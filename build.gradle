@@ -147,8 +147,14 @@ repositories {
     // }
     maven { url = "https://maven.createmod.net" } // Create, Ponder, Flywheel
     maven { url = "https://maven.tterrag.com" } // Registrate (old)
-    maven { url = "https://maven.ithundxr.dev/mirror" } // Registrate
-    maven { url = "https://maven.ithundxr.dev/releases" } // Registrate
+    maven {
+        url = "https://maven.ithundxr.dev/mirror"
+        content { includeGroup "com.tterrag.registrate" }
+    }
+    maven {
+        url = "https://maven.ithundxr.dev/releases"
+        content { includeGroup "com.tterrag.registrate" }
+    }
     maven { url = "https://raw.githubusercontent.com/Fuzss/modresources/main/maven/" } // ForgeConfigAPIPort
     maven {
         url = "https://www.cursemaven.com"
@@ -208,6 +214,7 @@ dependencies {
 // When "copyIdeResources" is enabled, this will also run before the game launches in IDE environments.
 // See https://docs.gradle.org/current/dsl/org.gradle.language.jvm.tasks.ProcessResources.html
 tasks.named('processResources', ProcessResources).configure {
+    filteringCharset = 'UTF-8'
     // <-- 新增这一行：解决重复文件报错 -->
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     var replaceProperties = [

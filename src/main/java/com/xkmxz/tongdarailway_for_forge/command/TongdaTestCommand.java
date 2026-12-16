@@ -198,13 +198,13 @@ public class TongdaTestCommand {
                 regionPos
         ), false);
 
-        RailwayBuilder builder = RailwayBuilder.getInstance(source.getLevel().getSeed());
+        RailwayBuilder builder = RailwayBuilder.getInstance(source.getLevel());
         if (builder == null) {
             source.sendFailure(Component.translatable("commands.tongdarailway.region_status.builder_not_initialized"));
             return 0;
         }
 
-        RailwayMap railwayMap = builder.regionRailways.get(regionPos);
+        RailwayMap railwayMap = builder.getRailwayMap(regionPos);
         if (railwayMap == null) {
             source.sendFailure(Component.translatable("commands.tongdarailway.region_status.no_railway_data"));
             return 0;
@@ -226,8 +226,7 @@ public class TongdaTestCommand {
             source.sendSuccess(() -> Component.translatable("commands.tongdarailway.region_status.station_positions_header"), false);
             for (StationPlanner.StationGenInfo station : railwayMap.stations) {
                 BlockPos pos = station.placePos();
-                String type = station.stationStructure() != null ?
-                        station.stationStructure().getType().name() : "UNKNOWN";
+                String type = station.type().name();
                 int distance = (int) Math.sqrt(playerPos.distSqr(pos));
                 source.sendSuccess(() -> Component.translatable(
                         "commands.tongdarailway.region_status.station_entry",
@@ -247,7 +246,7 @@ public class TongdaTestCommand {
         ChunkPos chunkPos = new ChunkPos(playerPos);
         RegionPos regionPos = MyMth.regionPosFromChunkPos(chunkPos);
 
-        RailwayBuilder builder = RailwayBuilder.getInstance(source.getLevel().getSeed());
+        RailwayBuilder builder = RailwayBuilder.getInstance(source.getLevel());
         if (builder == null) {
             source.sendFailure(Component.translatable("commands.tongdarailway.teleport.builder_not_initialized"));
             return 0;
@@ -260,7 +259,7 @@ public class TongdaTestCommand {
         for (int rx = -1; rx <= 1; rx++) {
             for (int rz = -1; rz <= 1; rz++) {
                 RegionPos searchRegion = new RegionPos(regionPos.x() + rx, regionPos.z() + rz);
-                RailwayMap railwayMap = builder.regionRailways.get(searchRegion);
+                RailwayMap railwayMap = builder.getRailwayMap(searchRegion);
                 if (railwayMap == null) continue;
 
                 for (StationPlanner.StationGenInfo station : railwayMap.stations) {

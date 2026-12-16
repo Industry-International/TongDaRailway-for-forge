@@ -17,11 +17,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class NoiseBasedChunkGeneratorMixin {
     @Inject(method = "buildSurface", at = @At("HEAD"))
     public void surfaceStart(WorldGenRegion level, StructureManager structureManager, RandomState random, ChunkAccess chunk, CallbackInfo ci) {
-        var dimensionType = level.dimensionType();
-        if (dimensionType.effectsLocation().toString().equals("minecraft:overworld")) {
+        RailwayBuilder railwayBuilder = RailwayBuilder.getInstance(level.getLevel());
+        if (railwayBuilder != null) {
             RegionPos regionPos = MyMth.regionPosFromChunkPos(chunk.getPos());
-
-            RailwayBuilder railwayBuilder = RailwayBuilder.getInstance(level.getSeed(), level);
             railwayBuilder.generateRailway(regionPos);
         }
     }

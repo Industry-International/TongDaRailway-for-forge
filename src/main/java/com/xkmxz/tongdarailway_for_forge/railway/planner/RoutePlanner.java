@@ -38,36 +38,30 @@ public class RoutePlanner {
         this.regionPos = regionPos;
     }
 
-    // Get cost map from nine adjacent regions
-    // ==================== 旧版方法 ====================
-    public int[][] getCostMap(WorldGenRegion level) {
-        int[][] heightMap = new int[Config.chunkGroupSize * samplingNum * 3][Config.chunkGroupSize * samplingNum * 3];
-        for (int[] ints : heightMap) {
-            Arrays.fill(ints, Integer.MAX_VALUE);
+    public int[][] getConnectionHeights(RailwayBuilder builder, RegionPos endRegion) {
+        int[][] startHeights = builder.getHeightMap(regionPos);
+        int[][] endHeights = builder.getHeightMap(endRegion);
+        int size = startHeights.length;
+        if (regionPos.x() != endRegion.x()) {
+            int[][] heights = new int[size * 2][];
+            System.arraycopy(startHeights, 0, heights, 0, size);
+            System.arraycopy(endHeights, 0, heights, size, size);
+            return heights;
         }
-        for (int i = -1; i < 2; i++) {
-            for (int j = -1; j < 2; j++) {
-                if (Math.abs(i) == 1 && Math.abs(j) == 1)
-                    continue;
-                RegionPos rPos = new RegionPos(regionPos.x() + i, regionPos.z() + j);
-                RailwayBuilder builder = RailwayBuilder.getInstance(level.getSeed());
-                int[][] map;
-                if (builder != null) {
-                    map = builder.regionHeightMap
-                            .computeIfAbsent(rPos, k -> getHeightMap(level.getLevel(), rPos));
-                } else {
-                    map = getHeightMap(level.getLevel(), rPos);
-                }
-                for (int x = 0; x < map.length; x++) {
-                    for (int z = 0; z < map[0].length; z++) {
-                        int picX = (i + 1) * Config.chunkGroupSize * samplingNum + x;
-                        int picZ = (j + 1) * Config.chunkGroupSize * samplingNum + z;
-                        heightMap[picX][picZ] = map[x][z];
-                    }
-                }
-            }
+        int[][] heights = new int[size][size * 2];
+        for (int x = 0; x < size; x++) {
+            System.arraycopy(startHeights[x], 0, heights[x], 0, size);
+            System.arraycopy(endHeights[x], 0, heights[x], size, size);
         }
-        return heightMap;
+        return heights;
+    }
+
+    public int[] worldToGrid(Vec3 worldPos) {
+        int gridStep = 16 / samplingNum;
+        return new int[]{
+                Mth.floor(worldPos.x / gridStep) - regionPos.x() * Config.chunkGroupSize * samplingNum,
+                Mth.floor(worldPos.z / gridStep) - regionPos.z() * Config.chunkGroupSize * samplingNum
+        };
     }
 
     public CellCost[][] getCostMapWithObstacles(WorldGenRegion level, ServerLevel serverLevel) {
@@ -137,7 +131,7 @@ public class RoutePlanner {
         return AStarPathfinder.findPath(heightMap, start, end, (x, z) -> obstacleCost[x][z]);
     }
 
-    private int[][] getHeightMap(ServerLevel serverLevel, RegionPos regionPos) {
+    public static int[][] sampleHeights(ServerLevel serverLevel, RegionPos regionPos) {
         // Height adaptive sampling height map
         ChunkGenerator gen = serverLevel.getChunkSource().getGenerator();
         RandomState cfg = serverLevel.getChunkSource().randomState();
@@ -149,20 +143,9 @@ public class RoutePlanner {
             return gen.getBaseHeight(wx, wz, Heightmap.Types.WORLD_SURFACE_WG, serverLevel, cfg);
         });
 
-        try {
-            long startTime = System.currentTimeMillis();
-            sampler.buildQuadTree(Config.chunkGroupSize * samplingNum);
-            long endTime = System.currentTimeMillis();
-            Tongdarailway_for_forge.LOGGER.info(" Build HeightMap time: {}ms", endTime - startTime);
-        } catch (InterruptedException e) {
-            Tongdarailway_for_forge.LOGGER.error(e.getMessage());
-        } finally {
-            sampler.shutdown();
-        }
-
-        int[][] heightMap = sampler.generateImage(Config.chunkGroupSize * samplingNum, Config.chunkGroupSize * samplingNum);
-
-        return heightMap;
+        int size = Config.chunkGroupSize * samplingNum;
+        sampler.buildQuadTree(size);
+        return sampler.generateImage(size, size);
     }
 
     /**
@@ -170,10 +153,22 @@ public class RoutePlanner {
      * @param way route map
      */
     public ResultWay getWay(List<int[]> way, int[][] costMap, StationPlanner.ConnectionGenInfo connectionGenInfo, ServerLevel level) {
-        List<int[]> handledHeightWay = handleHeight(way, level, costMap, connectionGenInfo);
-        // Convert to region coordinate system
-        handledHeightWay = handledHeightWay.stream().map(AStarPathfinder::pic2RegionPos).toList();
-        return connectTrackNew3(handledHeightWay, connectionGenInfo);
+        int minSteps = Mth.ceil(Math.abs(connectionGenInfo.end().y - connectionGenInfo.start().y) / TrackPutInfo.MAX_HEIGHT_OFFSET);
+        int requiredPoints = Math.max(2, minSteps - 1);
+        List<Vec3> points;
+        if (way.size() < requiredPoints) {
+            // A very short link may have too few grid cells to distribute the elevation change.
+            points = new ArrayList<>(requiredPoints);
+            for (int i = 1; i <= requiredPoints; i++) {
+                Vec3 point = connectionGenInfo.startApproach().lerp(connectionGenInfo.endApproach(), i / (requiredPoints + 1.0));
+                points.add(new Vec3(Math.round(point.x), Math.round(point.y), Math.round(point.z)));
+            }
+        } else {
+            List<int[]> path = handleHeight(way, level, costMap, connectionGenInfo);
+            int trim = Math.min(2, (path.size() - requiredPoints) / 2);
+            points = toWorldPath(path.subList(trim, path.size() - trim), connectionGenInfo);
+        }
+        return connectTracks(points, connectionGenInfo);
     }
 
     /**
@@ -182,7 +177,7 @@ public class RoutePlanner {
      * @param level server level
      */
     public List<int[]> handleHeight(List<int[]> path, ServerLevel level, int[][] heightMap, StationPlanner.ConnectionGenInfo con) {
-        List<double[]> adPath = new LinkedList<>();
+        List<double[]> adPath = new ArrayList<>(path.size());
         int seaLevel = level.getSeaLevel();
 
         // Initial pass
@@ -194,8 +189,8 @@ public class RoutePlanner {
             adPath.add(new double[]{p[0], p[1], h});
         }
 
-        adPath.get(0)[2] = con.connectStart()[2];
-        adPath.get(adPath.size() - 1)[2] = con.connectEnd()[2];
+        adPath.get(0)[2] = con.start().y;
+        adPath.get(adPath.size() - 1)[2] = con.end().y;
 
         // Height adjustment
         adPath = adjustmentHeight(adPath);
@@ -231,8 +226,8 @@ public class RoutePlanner {
             adPath = adPath1;
 
             // Smooth endpoints
-            double fh = con.connectStart()[2];
-            double lh = con.connectEnd()[2];
+            double fh = con.start().y;
+            double lh = con.end().y;
             if (adPath.size() > framed2 * 2 + 20) {
                 for (int i = 1; i < framed2 + 10; i++) {
                     double t = (double) i / (framed2 + 10);
@@ -253,6 +248,26 @@ public class RoutePlanner {
                 .collect(Collectors.toList());
     }
 
+    private List<Vec3> toWorldPath(List<int[]> path, StationPlanner.ConnectionGenInfo con) {
+        List<Vec3> points = new ArrayList<>(path.size());
+        // Reserve enough climb for the remaining steps, including the final station approach.
+        double previousY = con.start().y;
+        for (int i = 0; i < path.size(); i++) {
+            int[] point = path.get(i);
+            int remainingRise = (path.size() - i) * TrackPutInfo.MAX_HEIGHT_OFFSET;
+            double minY = Math.max(previousY - TrackPutInfo.MAX_HEIGHT_OFFSET, con.end().y - remainingRise);
+            double maxY = Math.min(previousY + TrackPutInfo.MAX_HEIGHT_OFFSET, con.end().y + remainingRise);
+            double y = Mth.clamp(point[2], minY, maxY);
+            points.add(MyMth.inRegionPos2WorldPos(
+                    regionPos,
+                    new Vec3(point[0], y, point[1])
+                            .multiply(16.0 / samplingNum, 1, 16.0 / samplingNum)
+            ));
+            previousY = y;
+        }
+        return points;
+    }
+
     private static List<double[]> adjustmentHeight(List<double[]> path) {
         List<double[]> adjustedPath = new ArrayList<>();
         if (path.size() < 2)
@@ -262,8 +277,10 @@ public class RoutePlanner {
         double pNum = path.size() - 1;
 
         // Calculate relative height
-        List<double[]> heightList0 = new ArrayList<>();
-        Map<Integer, List<double[]>> heightGroups = new HashMap<>();
+        List<double[]> heightList0 = new ArrayList<>(path.size());
+        Map<Integer, Integer> previousHeightIndex = new HashMap<>();
+        int[] nextHeightIndex = new int[path.size()];
+        Arrays.fill(nextHeightIndex, -1);
         double distance = 0;
         for (int i = 0; i < path.size(); i++) {
             double[] point = path.get(i);
@@ -275,8 +292,10 @@ public class RoutePlanner {
             }
             double[] p = {point[0], point[1], h, i, distance};
             heightList0.add(p);
-            int hi = (int) h;
-            heightGroups.computeIfAbsent(hi, k -> new ArrayList<>()).add(p);
+            Integer previousIndex = previousHeightIndex.put((int) h, i);
+            if (previousIndex != null) {
+                nextHeightIndex[previousIndex] = i;
+            }
         }
         double sec = Math.sqrt(Math.pow(heightList0.size(), 2) + Math.pow(Math.abs(hStart - hEnd), 2)) / (heightList0.size());
 
@@ -290,12 +309,9 @@ public class RoutePlanner {
             }
             if (hd == 0)
                 continue;
-            double h = thisPoint[2];
-            var group = heightGroups.get((int) h);
-            int groupIndex = group.indexOf(thisPoint);
-            if (groupIndex < group.size() - 1) {
-                double[] nextSameHeightPoint = group.get(groupIndex + 1);
-                int nextPointIndex = heightList0.indexOf(nextSameHeightPoint);
+            int nextPointIndex = nextHeightIndex[j];
+            if (nextPointIndex >= 0) {
+                double[] nextSameHeightPoint = heightList0.get(nextPointIndex);
                 double dA = thisPoint[4], dB = nextSameHeightPoint[4];
                 double iA = thisPoint[3], iB = nextSameHeightPoint[3];
                 boolean conditionBridge = hd < 0 && (iB - iA) * 4 * sec < dB - dA;
@@ -443,34 +459,35 @@ public class RoutePlanner {
         );
     }
 
-    private ResultWay connectTrackNew3(List<int[]> path, StationPlanner.ConnectionGenInfo con) {
-        List<Vec3> path0 = new ArrayList<>();
-        for (int i = 0; i < path.size() - 2; i++) {
-            int[] point = path.get(i);
-            path0.add(MyMth.inRegionPos2WorldPos(regionPos,
-                    new Vec3(point[0], point[2], point[1]).multiply(16.0 / samplingNum, 1, 16.0 / samplingNum)));
-        }
+    private ResultWay connectTracks(List<Vec3> path, StationPlanner.ConnectionGenInfo con) {
+        Vec3 pA = con.startApproach();
+        Vec3 pB = con.endApproach();
+        List<Vec3> waypoints = new ArrayList<>();
+        waypoints.add(pA);
+        // Keep the six-cell spacing where possible, retaining enough points for steep sections.
+        int index = 0;
+        while (index < path.size()) {
+            Vec3 point = path.get(index);
+            waypoints.add(point);
+            if (index == path.size() - 1) break;
 
-        List<Vec3> path1 = new ArrayList<>();
-        for (int i = 0; i < path0.size() - 12; i += 6) path1.add(path0.get(i));
-        path1.add(path0.get(path0.size() - 1));
+            int next = Math.min(index + 6, path.size() - 1);
+            while (next > index + 1 && Math.abs(path.get(next).y - point.y) > TrackPutInfo.MAX_HEIGHT_OFFSET) {
+                next--;
+            }
+            index = next;
+        }
+        waypoints.add(pB);
 
         ResultWay result = new ResultWay(new CurveRoute.CompositeCurve(), new ArrayList<>());
-
-        Vec3 pA = con.start().add(con.startDir().scale(30)).add(con.exitDir().scale(25));
         result.addBezier(con.start(), con.startDir(), pA.subtract(con.start()), con.exitDir().reverse());
-
-        Vec3 pB = con.end().add(con.endDir().scale(30)).add(con.exitDir().reverse().scale(25));
-        path1.add(0, pA);
-        path1.add(pB);
-
         Vec3 startDir = con.exitDir();
         Vec3 endDir;
-        for (int i = 0; i < path1.size() - 1; i++) {
-            Vec3 start = path1.get(i);
-            Vec3 end = path1.get(i + 1);
+        for (int i = 0; i < waypoints.size() - 1; i++) {
+            Vec3 start = waypoints.get(i);
+            Vec3 end = waypoints.get(i + 1);
             endDir = MyMth.get8Dir(end.subtract(start)).reverse();
-            if (i == path1.size() - 2) endDir = con.exitDir().reverse();
+            if (i == waypoints.size() - 2) endDir = con.exitDir().reverse();
 
             if (RoutePlanner.getConnect(BlockPos.containing(start.multiply(1,0,1)), BlockPos.containing(end.multiply(1,0,1)), startDir, endDir, false) != null) {
                 Vec3 dir = end.subtract(start).multiply(1, 0, 1).normalize();
@@ -516,11 +533,16 @@ public class RoutePlanner {
                 if (connect.startExtent < 4 || connect.endExtent < 4) {
                     h = connect.startExtent < connect.endExtent ? (int) start.y : (int) end.y;
                 }
-                Vec3 conStart = new Vec3(connect.startPos.x, h, connect.startPos.z);
-                Vec3 conEnd = new Vec3(connect.endPos.x, h, connect.endPos.z);
-                if (connect.startExtent != 0) addBezier(start, startDir, conStart.subtract(start), startDir.reverse());
+                // With no horizontal extension the curve itself must meet the original endpoint.
+                Vec3 conStart = connect.startPos.equals(s) ? start : new Vec3(connect.startPos.x, h, connect.startPos.z);
+                Vec3 conEnd = connect.endPos.equals(e) ? end : new Vec3(connect.endPos.x, h, connect.endPos.z);
+                if (conStart.x == conEnd.x && conStart.z == conEnd.z && conStart.y != conEnd.y) {
+                    addBezier(start, startDir, end.subtract(start), endDir);
+                    return;
+                }
+                addBezier(start, startDir, conStart.subtract(start), startDir.reverse());
                 addBezier(conStart, startDir, conEnd.subtract(conStart), endDir);
-                if (connect.endExtent != 0) addBezier(conEnd, endDir.reverse(), end.subtract(conEnd), endDir);
+                addBezier(conEnd, endDir.reverse(), end.subtract(conEnd), endDir);
             } else {
                 addBezier(start, startDir, end.subtract(start), endDir);
                 Tongdarailway_for_forge.LOGGER.warn("The road position cannot be determined, and the line has been forced to connect. {} {}", start, end);
@@ -544,6 +566,7 @@ public class RoutePlanner {
         }
 
         public void addBezier(Vec3 start, Vec3 startDir, Vec3 endOffset, Vec3 endDir) {
+            if (endOffset.lengthSqr() == 0) return;
             if (Math.abs(startDir.dot(endDir)) > 0.9999 && startDir.dot(endOffset.normalize()) > 0.9999 && Math.abs(endOffset.y) < 0.1) {
                 // 直线段：调用 addLine 生成整条铁轨
                 addLine(start, start.add(endOffset));

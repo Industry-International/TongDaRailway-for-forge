@@ -5,6 +5,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.nbt.DoubleTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.util.Mth;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
@@ -67,10 +68,14 @@ public class CurveRoute {
         }
 
         public double distanceTo(Point3D other) {
+            return Math.sqrt(distanceToSqr(other));
+        }
+
+        public double distanceToSqr(Point3D other) {
             double dx = x - other.x;
             double dy = y - other.y;
             double dz = z - other.z;
-            return Math.sqrt(dx * dx + dy * dy + dz * dz);
+            return dx * dx + dy * dy + dz * dz;
         }
 
         @Override
@@ -155,6 +160,7 @@ public class CurveRoute {
         Point3D evaluate(double t);
         Point3D derivative(double t);
         double getLength();
+        AABB bounds();
         List<Point3D> rasterize(int n);
     }
 
@@ -192,10 +198,15 @@ public class CurveRoute {
         }
 
         @Override
+        public AABB bounds() {
+            return new AABB(start.x, start.y, start.z, end.x, end.y, end.z);
+        }
+
+        @Override
         public List<Point3D> rasterize(int n) {
             List<Point3D> points = new ArrayList<>();
             double len = getLength();
-            int steps = (int) Math.ceil(len);  // 步数按长度取整
+            int steps = Math.max(1, (int) Math.ceil(len));
             for (int i = 0; i <= steps; i++) {
                 double t = i / (double) steps;
                 Point3D p = evaluate(t);
@@ -213,6 +224,13 @@ public class CurveRoute {
             this.p1 = p1;
             this.p2 = p2;
             this.p3 = p3;
+        }
+
+        @Override
+        public AABB bounds() {
+            // The entire Bezier curve is inside the convex hull of its control points.
+            return new AABB(p0.x, p0.y, p0.z, p3.x, p3.y, p3.z)
+                    .minmax(new AABB(p1.x, p1.y, p1.z, p2.x, p2.y, p2.z));
         }
 
         public static CubicBezier getCubicBezier(
@@ -520,24 +538,27 @@ public class CurveRoute {
     }
 
     public static class CompositeCurve {
-        private List<CurveSegment> segments = new ArrayList<>();
-        private List<Double> segmentLengths = new ArrayList<>();
+        private final List<CurveSegment> segments = new ArrayList<>();
+        private final List<Double> segmentLengths = new ArrayList<>();
+        private final List<Double> segmentStartLengths = new ArrayList<>();
+        private final List<AABB> segmentBounds = new ArrayList<>();
 
         public double getTotalLength() {
             return totalLength;
         }
 
         private double totalLength = 0;
-        private List<Frame> parallelFrames;
-        private boolean framesComputed = false;
+        private volatile List<Frame> parallelFrames;
         private static final int SAMPLE_COUNT = 100;
 
         public void addSegment(CurveSegment segment) {
             segments.add(segment);
             double length = segment.getLength();
             segmentLengths.add(length);
+            segmentStartLengths.add(totalLength);
+            segmentBounds.add(segment.bounds());
             totalLength += length;
-            framesComputed = false;
+            parallelFrames = null;
         }
 
         public List<CurveSegment> getSegments() {
@@ -577,35 +598,55 @@ public class CurveRoute {
             return 1.0;
         }
 
-        private void ensureFramesComputed() {
-            if (!framesComputed || parallelFrames == null) {
+        private synchronized List<Frame> computeFramesIfAbsent() {
+            if (parallelFrames == null) {
                 parallelFrames = ParallelTransportFrameCalculator.computeParallelTransportFrames(this, SAMPLE_COUNT);
-                framesComputed = true;
             }
+            return parallelFrames;
         }
 
         public NearestPointResult findNearestPoint(Point3D point) {
+            return findNearestPoint(point, 0);
+        }
+
+        public NearestPointResult findNearestPoint(Point3D point, int initialSegment) {
             if (segments.isEmpty()) {
                 throw new IllegalStateException("Curve has no segments defined");
             }
 
-            ensureFramesComputed();
-
-            NearestPointResult bestResult = null;
+            Vec3 target = new Vec3(point.x, point.y, point.z);
+            int bestSegmentIndex = initialSegment;
+            CurveSegment initial = segments.get(initialSegment);
+            double bestParameter = findNearestParameter(initial, point);
+            Point3D bestPoint = initial.evaluate(bestParameter);
+            double bestDistance = bestPoint.distanceToSqr(point);
 
             for (int i = 0; i < segments.size(); i++) {
+                if (i == initialSegment || segmentBounds.get(i).distanceToSqr(target) > bestDistance) {
+                    continue;
+                }
                 CurveSegment segment = segments.get(i);
-                NearestPointResult segmentResult = findNearestOnSegment(segment, point, i);
-
-                if (bestResult == null || segmentResult.distance < bestResult.distance) {
-                    bestResult = segmentResult;
+                double parameter = findNearestParameter(segment, point);
+                Point3D nearest = segment.evaluate(parameter);
+                double distance = nearest.distanceToSqr(point);
+                if (distance < bestDistance || (distance == bestDistance && i < bestSegmentIndex)) {
+                    bestSegmentIndex = i;
+                    bestParameter = parameter;
+                    bestPoint = nearest;
+                    bestDistance = distance;
                 }
             }
 
-            return bestResult;
+            List<Frame> frames = parallelFrames;
+            if (frames == null) {
+                frames = computeFramesIfAbsent();
+            }
+            Frame frame = ParallelTransportFrameCalculator.getFrameAtParameter(
+                    frames, getGlobalParameter(bestSegmentIndex, bestParameter), SAMPLE_COUNT);
+            return new NearestPointResult(bestPoint, bestParameter, Math.sqrt(bestDistance), frame, bestSegmentIndex);
         }
 
-        private NearestPointResult findNearestOnSegment(CurveSegment segment, Point3D point, int segmentIndex) {
+        private double findNearestParameter(CurveSegment segment, Point3D point) {
             int iterations = 20;
             double low = 0.0;
             double high = 1.0;
@@ -617,8 +658,8 @@ public class CurveRoute {
                 Point3D p1 = segment.evaluate(t1);
                 Point3D p2 = segment.evaluate(t2);
 
-                double d1 = p1.distanceTo(point);
-                double d2 = p2.distanceTo(point);
+                double d1 = p1.distanceToSqr(point);
+                double d2 = p2.distanceToSqr(point);
 
                 if (d1 < d2) {
                     high = t2;
@@ -627,22 +668,11 @@ public class CurveRoute {
                 }
             }
 
-            double bestT = (low + high) / 2.0;
-            Point3D nearestPoint = segment.evaluate(bestT);
-            double distance = nearestPoint.distanceTo(point);
-
-            Frame frame = ParallelTransportFrameCalculator.getFrameAtParameter(
-                    parallelFrames, getGlobalParameter(segmentIndex, bestT), SAMPLE_COUNT);
-
-            return new NearestPointResult(nearestPoint, bestT, distance, frame, segmentIndex);
+            return (low + high) / 2.0;
         }
 
         public double getGlobalParameter(int segmentIndex, double segmentT) {
-            double accumulated = 0;
-            for (int i = 0; i < segmentIndex; i++) {
-                accumulated += segmentLengths.get(i);
-            }
-            accumulated += segmentLengths.get(segmentIndex) * segmentT;
+            double accumulated = segmentStartLengths.get(segmentIndex) + segmentLengths.get(segmentIndex) * segmentT;
             return accumulated / totalLength;
         }
 

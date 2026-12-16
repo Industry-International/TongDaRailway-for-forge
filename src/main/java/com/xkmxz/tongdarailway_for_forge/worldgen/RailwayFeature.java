@@ -42,18 +42,15 @@ public class RailwayFeature extends Feature<RailwayFeatureConfig> {
         ChunkPos cPos = new ChunkPos(ctx.origin());
         RegionPos regionPos = MyMth.regionPosFromChunkPos(cPos);
         WorldGenLevel world = ctx.level();
-        ChunkAccess chunk = world.getChunk(cPos.x, cPos.z);
-
-        RailwayBuilder builder = RailwayBuilder.getInstance(ctx.level().getSeed());
+        RailwayBuilder builder = RailwayBuilder.getInstance(world.getLevel());
         if (builder == null) return false;
 
-        RailwayMap railwayMap = builder.regionRailways.get(regionPos);
+        RailwayMap railwayMap = builder.getRailwayMap(regionPos);
         if (railwayMap == null) return false;
 
-        if (builder.regionRailways.containsKey(regionPos)) {
-            if (railwayMap.routeMap.containsKey(cPos)) {
-                placeRoadbed(railwayMap, cPos, chunk, world);
-            }
+        var routes = railwayMap.routeMap.get(cPos);
+        if (routes != null) {
+            placeRoadbed(routes, cPos, world.getChunk(cPos.x, cPos.z), world);
         }
 
         for (StationPlanner.StationGenInfo stationPlace : railwayMap.stations) {
@@ -64,37 +61,33 @@ public class RailwayFeature extends Feature<RailwayFeatureConfig> {
             station.putSegment(world, cPos, pos);
         }
 
-        if (Config.useTrackSpawnerPlaceTrack && Config.generateTrackSpawner) {
-                if (builder.regionRailways.containsKey(regionPos)) {
-                    if (railwayMap.trackMap.containsKey(cPos)) {
-                        var trackList = railwayMap.trackMap.get(cPos);
-                        var firstInfo = trackList.get(0);
-                        BlockPos checkPos = firstInfo.pos().offset(0, -1, 0);
-                        if (!world.getBlockState(checkPos).is(ModBlocks.TRACK_SPAWNER.get())) {
-                            world.setBlock(checkPos, ModBlocks.TRACK_SPAWNER.get().defaultBlockState(), 3);
-                        }
-                        if (world.getBlockEntity(checkPos) instanceof TrackSpawnerBlockEntity trackSpawner) {
-                            trackSpawner.addTrackPutInfo(railwayMap.trackMap.get(cPos));
-                        }
-                    }
-                }
+        List<TrackPutInfo> tracks = railwayMap.trackMap.get(cPos);
+        if (tracks == null || tracks.isEmpty()) {
+            return true;
         }
-        if (!Config.useTrackSpawnerPlaceTrack) {
-            if (builder.regionRailways.containsKey(regionPos) && railwayMap.trackMap.containsKey(cPos)) {
-                List<TrackPutInfo> tracks = railwayMap.trackMap.get(cPos);
-                tracks.forEach(track -> {
-                    if (track.bezier() != null) {
-                        if (Math.abs(track.bezier().endOffset().y) > 15){
-                            Tongdarailway_for_forge.LOGGER.warn("Railway track height offset is too large. Generation Failed at" + track.pos().toString());
-                            return;
-                        }
-                        placeCurveTrack(world, track);
-                    } else {
-                        if (!world.getBlockState(track.pos()).is(AllBlocks.TRACK.get())) {
-                            world.setBlock(track.pos(), AllBlocks.TRACK.get().defaultBlockState().setValue(TrackBlock.SHAPE, track.shape()), 3);
-                        }
-                    }
-                });
+
+        if (Config.useTrackSpawnerPlaceTrack) {
+            if (Config.generateTrackSpawner) {
+                BlockPos spawnerPos = tracks.get(0).pos().below();
+                if (!world.getBlockState(spawnerPos).is(ModBlocks.TRACK_SPAWNER.get())) {
+                    world.setBlock(spawnerPos, ModBlocks.TRACK_SPAWNER.get().defaultBlockState(), 3);
+                }
+                if (world.getBlockEntity(spawnerPos) instanceof TrackSpawnerBlockEntity trackSpawner) {
+                    trackSpawner.addTrackPutInfo(tracks);
+                }
+            }
+            return true;
+        }
+
+        for (TrackPutInfo track : tracks) {
+            if (track.bezier() != null) {
+                if (Math.abs(track.bezier().endOffset().y) > TrackPutInfo.MAX_HEIGHT_OFFSET) {
+                    Tongdarailway_for_forge.LOGGER.warn("Railway track height offset is too large. Generation failed at {}", track.pos());
+                    continue;
+                }
+                placeCurveTrack(world, track);
+            } else if (!world.getBlockState(track.pos()).is(AllBlocks.TRACK.get())) {
+                world.setBlock(track.pos(), AllBlocks.TRACK.get().defaultBlockState().setValue(TrackBlock.SHAPE, track.shape()), 3);
             }
         }
 
@@ -159,8 +152,7 @@ public class RailwayFeature extends Feature<RailwayFeatureConfig> {
         return new Vec3(offX, 0, offZ);
     }
 
-    private static void placeRoadbed(RailwayMap railwayMap, ChunkPos cPos, ChunkAccess chunk, WorldGenLevel world) {
-        var routes = railwayMap.routeMap.get(cPos);
+    private static void placeRoadbed(Iterable<CurveRoute.CompositeCurve> routes, ChunkPos cPos, ChunkAccess chunk, WorldGenLevel world) {
         for (CurveRoute.CompositeCurve route : routes) {
             int seed = route.getSegments().size();
             RailwayTemplate ground = RoadbedManager.getRandomGround(seed);
@@ -182,11 +174,11 @@ public class RailwayFeature extends Feature<RailwayFeatureConfig> {
                     int wz = cPos.z*16 + z;
                     double y = -(A/B)*wx - (C/B)*wz - (D/B);
                     var worldPoint = new CurveRoute.Point3D(wx, y, wz);
-                    var result = route.findNearestPoint(worldPoint);
+                    var result = route.findNearestPoint(worldPoint, result0.segmentIndex);
                     var nearest = result.nearestPoint;
                     var frame = CurveRoute.adjustmentFrame(result.frame);
 
-                    double t = route.getGlobalParameter(result.segmentIndex, result.parameter);
+                    double localX = route.getGlobalParameter(result.segmentIndex, result.parameter) * route.getTotalLength();
 
                     BlockPos nearestPos = new BlockPos((int) nearest.x, (int) nearest.y, (int) nearest.z);
                     int h = world.getHeight(Heightmap.Types.OCEAN_FLOOR_WG, nearestPos.getX(), nearestPos.getZ());
@@ -212,7 +204,6 @@ public class RailwayFeature extends Feature<RailwayFeatureConfig> {
                         if (Math.abs(vec.dot(frame.tangent)) > 3)
                             continue;
 
-                        double localX = t * route.getTotalLength();
                         double localY = vec.dot(frame.normal);
                         double localZ = vec.dot(frame.binormal);
 

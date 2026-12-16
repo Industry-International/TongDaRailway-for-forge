@@ -11,6 +11,8 @@ public record TrackPutInfo(
         BezierInfo bezier,
         TrackShape endShape
 ) {
+    public static final int MAX_HEIGHT_OFFSET = 15;
+
     public static TrackPutInfo getByDir(BlockPos pos, Vec3 dir, BezierInfo bezier) {
         if (bezier != null)
             return new TrackPutInfo(pos, getShape(dir), bezier, getShape(bezier.endAxis));

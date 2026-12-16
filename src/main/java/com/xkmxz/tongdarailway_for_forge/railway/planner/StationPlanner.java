@@ -1,6 +1,5 @@
 package com.xkmxz.tongdarailway_for_forge.railway.planner;
 
-import com.xkmxz.tongdarailway_for_forge.Tongdarailway_for_forge;
 import com.xkmxz.tongdarailway_for_forge.railway.RegionPos;
 import com.xkmxz.tongdarailway_for_forge.structure.StationManager;
 import com.xkmxz.tongdarailway_for_forge.structure.StationStructure;
@@ -11,8 +10,10 @@ import net.minecraft.core.Holder;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BiomeTags;
+import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -36,6 +37,7 @@ public class StationPlanner {
     public static List<StationGenInfo> generateStation(RegionPos regionPos, ServerLevel level, long seed) {
         ChunkGenerator gen = level.getChunkSource().getGenerator();
         RandomState cfg = level.getChunkSource().randomState();
+        BiomeManager biomeManager = level.getBiomeManager().withDifferentSource(level::getUncachedNoiseBiome);
 
         long regionSeed = seed + regionPos.hashCode();
         List<StationGenInfo> result = new ArrayList<>();
@@ -50,7 +52,7 @@ public class StationPlanner {
             z = chunkPos.getBlockZ(0);
             y = gen.getBaseHeight(x, z, Heightmap.Types.WORLD_SURFACE, level, cfg);
 
-            biome = level.getBiome(new BlockPos(x, y, z));
+            biome = biomeManager.getBiome(new BlockPos(x, y, z));
             if (!biome.is(BiomeTags.IS_OCEAN)) {
                 int h = Math.max(y, level.getSeaLevel());
                 h = Math.min(h, level.getSeaLevel() + heightMaxIncrement);
@@ -64,42 +66,50 @@ public class StationPlanner {
                     station = StationManager.getRandomNormalStation(regionSeed);
                     placeH = h - 10;
                 }
-                result.add(new StationGenInfo(station, new BlockPos(x, placeH, z)));
-                return result;
+                if (station != null) {
+                    result.add(new StationGenInfo(station, new BlockPos(x, placeH, z)));
+                    return result;
+                }
             }
         }
         return result;
     }
 
-    // 路线连接生成（原始版本，无坡度检查）
-    public List<ConnectionGenInfo> generateConnections(ServerLevel level, long seed) {
+    // Route connection generation
+    public List<ConnectionGenInfo> generateConnections(ServerLevel level, long seed, List<StationGenInfo> thisStations) {
         List<ConnectionGenInfo> result = new ArrayList<>();
 
-        List<StationGenInfo> thisStations = generateStation(regionPos, level, seed);
-        if (thisStations.isEmpty()) return result;
+        // Skip if current region has no station (ocean biome)
+        if (thisStations.isEmpty()) {
+            return result;
+        }
 
-        List<StationGenInfo> north = generateStation(new RegionPos(regionPos.x(), regionPos.z() - 1), level, seed);
-        List<StationGenInfo> south = generateStation(new RegionPos(regionPos.x(), regionPos.z() + 1), level, seed);
-        List<StationGenInfo> east = generateStation(new RegionPos(regionPos.x() + 1, regionPos.z()), level, seed);
-        List<StationGenInfo> west = generateStation(new RegionPos(regionPos.x() - 1, regionPos.z()), level, seed);
+        RegionPos northRegion = new RegionPos(regionPos.x(), regionPos.z() - 1);
+        RegionPos southRegion = new RegionPos(regionPos.x(), regionPos.z() + 1);
+        RegionPos eastRegion = new RegionPos(regionPos.x() + 1, regionPos.z());
+        RegionPos westRegion = new RegionPos(regionPos.x() - 1, regionPos.z());
+        List<StationGenInfo> north = generateStation(northRegion, level, seed);
+        List<StationGenInfo> south = generateStation(southRegion, level, seed);
+        List<StationGenInfo> east = generateStation(eastRegion, level, seed);
+        List<StationGenInfo> west = generateStation(westRegion, level, seed);
 
         var thisAssignedExits = assignExits(getExitsPos(thisStations));
 
         if (!east.isEmpty()) {
             var eastAssignedExits = assignExits(getExitsPos(east));
-            result.add(ConnectionGenInfo.getConnectionInfo(thisAssignedExits.get(3), eastAssignedExits.get(2), new Vec3(1, 0, 0)));
+            result.add(ConnectionGenInfo.getConnectionInfo(regionPos, eastRegion, thisAssignedExits.get(3), eastAssignedExits.get(2), new Vec3(1, 0, 0)));
         }
         if (!west.isEmpty()) {
             var westAssignedExits = assignExits(getExitsPos(west));
-            result.add(ConnectionGenInfo.getConnectionInfo(westAssignedExits.get(3), thisAssignedExits.get(2), new Vec3(1, 0, 0)));
+            result.add(ConnectionGenInfo.getConnectionInfo(westRegion, regionPos, westAssignedExits.get(3), thisAssignedExits.get(2), new Vec3(1, 0, 0)));
         }
         if (!north.isEmpty()) {
             var northAssignedExits = assignExits(getExitsPos(north));
-            result.add(ConnectionGenInfo.getConnectionInfo(northAssignedExits.get(1), thisAssignedExits.get(0), new Vec3(0, 0, 1)));
+            result.add(ConnectionGenInfo.getConnectionInfo(northRegion, regionPos, northAssignedExits.get(1), thisAssignedExits.get(0), new Vec3(0, 0, 1)));
         }
         if (!south.isEmpty()) {
             var southAssignedExits = assignExits(getExitsPos(south));
-            result.add(ConnectionGenInfo.getConnectionInfo(thisAssignedExits.get(1), southAssignedExits.get(0), new Vec3(0, 0, 1)));
+            result.add(ConnectionGenInfo.getConnectionInfo(regionPos, southRegion, thisAssignedExits.get(1), southAssignedExits.get(0), new Vec3(0, 0, 1)));
         }
 
         return result;
@@ -110,7 +120,7 @@ public class StationPlanner {
         List<StationStructure.Exit> exits = new ArrayList<>();
         for (StationGenInfo station : stations) {
             BlockPos placePos = station.placePos;
-            for (StationStructure.Exit exit : station.stationStructure.getExits()) {
+            for (StationStructure.Exit exit : station.stationStructure().getExits()) {
                 BlockPos offset = exit.exitPos();
                 exits.add(new StationStructure.Exit(placePos.offset(offset), exit.dir()));
             }
@@ -150,19 +160,28 @@ public class StationPlanner {
         return result;
     }
 
-    private static int[] getConnectStart(BlockPos exitPos, Vec3 dir, Vec3 offset, Vec3 exitDir) {
-        Vec3 pos = Vec3.atCenterOf(exitPos);
-        Vec3 addOff = exitDir.scale(68);  // 原始出站距离
-        Vec3 start = pos.add(dir.scale(30).add(addOff));
-        return new int[]{(int) start.x, (int) start.z, exitPos.getY()};
-    }
+    // Station generation info (world coordinate system)
+    public record StationGenInfo(
+            int id,
+            StationStructure.StationType type,
+            BlockPos placePos
+    ) {
+        public StationGenInfo(StationStructure station, BlockPos placePos) {
+            this(station.getId(), station.getType(), placePos);
+        }
 
-    // 车站生成信息记录
-    public record StationGenInfo(StationStructure stationStructure, BlockPos placePos) {
+        // Keep the saved ID even when a data pack supplying the template is missing.
+        public StationStructure stationStructure() {
+            return switch (type) {
+                case NORMAL -> StationManager.normalStation.get(id);
+                case UNDER_GROUND -> StationManager.undergroundStation.get(id);
+            };
+        }
+
         public CompoundTag toNBT() {
             CompoundTag tag = new CompoundTag();
-            tag.putInt("id", stationStructure.getId());
-            tag.putString("type", stationStructure.getType().name());
+            tag.putInt("id", id);
+            tag.putString("type", type.name());
             tag.putInt("x", placePos.getX());
             tag.putInt("y", placePos.getY());
             tag.putInt("z", placePos.getZ());
@@ -175,31 +194,53 @@ public class StationPlanner {
             int y = tag.getInt("y");
             int z = tag.getInt("z");
             StationStructure.StationType type = StationStructure.StationType.valueOf(tag.getString("type"));
-            StationStructure stationStructure = null;
-            switch (type) {
-                case NORMAL -> {
-                    if (StationManager.normalStation.containsKey(id))
-                        stationStructure = StationManager.normalStation.get(id);
-                }
-                case UNDER_GROUND -> {
-                    if (StationManager.undergroundStation.containsKey(id))
-                        stationStructure = StationManager.undergroundStation.get(id);
-                }
-            }
-            return new StationGenInfo(stationStructure, new BlockPos(x, y, z));
+            return new StationGenInfo(id, type, new BlockPos(x, y, z));
         }
     }
 
-    // 连接信息记录
-    public record ConnectionGenInfo(Vec3 start, Vec3 startDir, Vec3 end, Vec3 endDir,
-                                    int[] connectStart, int[] connectEnd, Vec3 exitDir) {
-        public static ConnectionGenInfo getConnectionInfo(StationStructure.Exit A, StationStructure.Exit B, Vec3 exitDir) {
-            Vec3 APos = new Vec3(A.exitPos().getX(), A.exitPos().getY(), A.exitPos().getZ());
-            Vec3 BPos = new Vec3(B.exitPos().getX(), B.exitPos().getY(), B.exitPos().getZ());
-            return new ConnectionGenInfo(APos, A.dir(), BPos, B.dir(),
-                    getConnectStart(A.exitPos(), A.dir(), BPos.subtract(APos), exitDir),
-                    getConnectStart(B.exitPos(), B.dir(), APos.subtract(BPos), exitDir.reverse()),
-                    exitDir);
+    /**
+     * Route connection info (world coordinate system)
+     */
+    public record ConnectionGenInfo(
+            RegionPos startRegion,
+            RegionPos endRegion,
+            Vec3 start,
+            Vec3 startDir,
+            Vec3 end,
+            Vec3 endDir,
+            Vec3 startApproach,
+            Vec3 endApproach,
+            Vec3 exitDir
+    ) {
+        public static ConnectionGenInfo getConnectionInfo(RegionPos startRegion, RegionPos endRegion,
+                                                           StationStructure.Exit from, StationStructure.Exit to, Vec3 exitDir) {
+            Vec3 start = Vec3.atLowerCornerOf(from.exitPos());
+            Vec3 end = Vec3.atLowerCornerOf(to.exitPos());
+            // Leave at least half the span for the path, even with two straight station approaches.
+            int reach = Math.min(30, (int) end.subtract(start).dot(exitDir) / 8);
+            return new ConnectionGenInfo(startRegion, endRegion, start, from.dir(), end, to.dir(),
+                    approach(startRegion, start, from.dir(), exitDir, reach),
+                    approach(endRegion, end, to.dir(), exitDir.reverse(), reach), exitDir);
+        }
+
+        private static Vec3 approach(RegionPos region, Vec3 pos, Vec3 dir, Vec3 forward, int reach) {
+            Vec3 point = pos.add(dir.add(forward).scale(reach));
+            // Lateral station exits must stay inside the two regions used for pathfinding.
+            int size = chunkGroupSize * 16;
+            if (forward.x == 0) {
+                int minX = region.x() * size;
+                return new Vec3(Mth.clamp(point.x, minX, minX + size - 1), point.y, point.z);
+            }
+            int minZ = region.z() * size;
+            return new Vec3(point.x, point.y, Mth.clamp(point.z, minZ, minZ + size - 1));
+        }
+
+        public Vec3 connectStart() {
+            return startApproach.add(exitDir.scale(10));
+        }
+
+        public Vec3 connectEnd() {
+            return endApproach.subtract(exitDir.scale(10));
         }
     }
 }
